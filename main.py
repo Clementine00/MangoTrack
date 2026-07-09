@@ -13,6 +13,7 @@ Endpoints:
     /track/{manga_id}   — stop tracking a manga (DELETE); also forgets its notifications
     /track              — list tracked manga (GET)
     /check              — scheduled sweep for new chapters + notification delivery (POST, secret-gated)
+    /notify             — drain the notification queue only, no sweep (POST, secret-gated)
 """
 import logging
 import os
@@ -517,12 +518,15 @@ def is_newer(latest: str, stored: str | None) -> bool:
         return latest != stored
 
 
-def require_check_token(authorization: str = Header(default="")) -> None:
-    """Guard /check with a shared secret sent as `Authorization: Bearer <token>`.
+def require_cron_token(authorization: str = Header(default="")) -> None:
+    """Guard the cron-driven endpoints (/check, /notify) with a shared secret
+    sent as `Authorization: Bearer <token>`.
 
     `secrets.compare_digest` is a constant-time comparison (avoids leaking the
     token via response timing). Fails closed: if CHECK_TOKEN is unset, no caller
-    can match, so the endpoint is locked rather than wide open.
+    can match, so the endpoint is locked rather than wide open. The env var keeps
+    its `CHECK_TOKEN` name — the secret is genuinely shared, and renaming it would
+    mean rotating a live Fly/GitHub secret for zero behavior change.
     """
     expected = f"Bearer {CHECK_TOKEN}"
     if not CHECK_TOKEN or not secrets.compare_digest(authorization, expected):
@@ -600,7 +604,7 @@ async def deliver_pending() -> int:
 
 
 @app.post("/check")
-async def check(_: None = Depends(require_check_token)) -> dict[str, int]:
+async def check(_: None = Depends(require_cron_token)) -> dict[str, int]:
     """Scheduled sweep: for each tracked manga, detect a newer latest chapter,
     advance its baseline, and record a pending notification — then drain any
     undelivered notifications to ntfy. Secret-gated and triggered by an external
@@ -652,3 +656,21 @@ async def check(_: None = Depends(require_check_token)) -> dict[str, int]:
     delivered = await deliver_pending()
     log.info("check complete", extra={"checked": checked, "new": new, "delivered": delivered})
     return {"checked": checked, "new": new, "delivered": delivered}
+
+
+@app.post("/notify")
+async def notify_endpoint(_: None = Depends(require_cron_token)) -> dict[str, int]:
+    """Delivery-only trigger: drain the pending-notification queue to ntfy,
+    without a MangaDex sweep. Same secret gate and same `deliver_pending()` as
+    /check's tail — this just exposes that drain as an independent endpoint.
+
+    Why it exists: /check delivers on its own (slow, gentle) 2h detection cadence,
+    so a push that fails only retries up to 2h later, and draining the queue
+    otherwise forces a full upstream sweep. A separate cron hitting /notify on a
+    snappier schedule lets delivery/retry run independently of detection, with no
+    wasted MangaDex calls. On the happy path there's nothing pending, so a wake
+    costs one cheap DB read and returns delivered=0.
+    """
+    delivered = await deliver_pending()
+    log.info("notify complete", extra={"delivered": delivered})
+    return {"delivered": delivered}

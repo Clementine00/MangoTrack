@@ -614,6 +614,65 @@ def test_check_delivery_failure_retries_next_sweep(db, check_auth, ntfy_topic):
         assert conn.execute("SELECT delivered FROM notifications").fetchone()["delivered"] == 1
 
 
+# --- notify endpoint (delivery-only trigger) -------------------------------
+
+
+def test_notify_requires_secret(db):
+    """No token → 401, same fail-closed gate as /check (CHECK_TOKEN unset here)."""
+    resp = client.post("/notify")
+    assert resp.status_code == 401
+
+
+def test_notify_rejects_wrong_token(db, check_auth):
+    """A token that doesn't match → 401."""
+    resp = client.post("/notify", headers={"Authorization": "Bearer wrong"})
+    assert resp.status_code == 401
+
+
+@respx.mock
+def test_notify_drains_pending_without_sweeping(db, check_auth, ntfy_topic):
+    """/notify delivers a queued notification with NO MangaDex feed call.
+
+    Set up a pending row via a /check whose push failed, then let ntfy recover
+    and drain it through /notify. The feed route is asserted un-called during the
+    /notify pass — proving delivery is decoupled from detection.
+    """
+    route = respx.get(FEED_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"data": [{"attributes": {"chapter": "42", "title": None, "publishAt": None}}]},
+        )
+    )
+    respx.get(MANGA_URL).mock(return_value=_manga_title_response({"en": "Hitoner"}))
+    client.post(f"/track/{TRACKED_MANGA_ID}")          # baseline = 42
+
+    route.mock(
+        return_value=httpx.Response(
+            200,
+            json={"data": [{"attributes": {"chapter": "50", "title": None, "publishAt": None}}]},
+        )
+    )
+    push = respx.post(NTFY_URL).mock(return_value=httpx.Response(500))   # ntfy is down
+    client.post("/check", headers=check_auth)          # detects 50, push fails → pending
+    feed_calls_after_detection = route.call_count
+
+    # ntfy recovers; /notify drains the queue on its own, no feed sweep.
+    push.mock(return_value=httpx.Response(200, json={}))
+    resp = client.post("/notify", headers=check_auth)
+
+    assert resp.json() == {"delivered": 1}
+    assert route.call_count == feed_calls_after_detection   # no new MangaDex sweep
+    with main.get_db() as conn:
+        assert conn.execute("SELECT delivered FROM notifications").fetchone()["delivered"] == 1
+
+
+def test_notify_empty_queue_is_a_noop(db, check_auth, ntfy_topic):
+    """Nothing pending → delivered=0, the cheap happy-path wake."""
+    resp = client.post("/notify", headers=check_auth)
+    assert resp.status_code == 200
+    assert resp.json() == {"delivered": 0}
+
+
 # --- structured logging ----------------------------------------------------
 
 
