@@ -1,0 +1,24 @@
+name: Notification delivery
+
+# Drains the pending-notification queue by hitting POST /notify, which delivers
+# to ntfy WITHOUT a MangaDex sweep. This runs on a snappier cadence than the 2h
+# /check so a push that failed (ntfy blip) retries within ~30min instead of
+# waiting for the next detection sweep. It shares /check's HTTP-wake trick: the
+# request auto-starts the scaled-to-zero machine on Fly.
+#
+# No dead-man's switch here on purpose: under the "check still delivers" design,
+# /check (which HAS the snitch) is the delivery backstop, so a lapse in /notify
+# only slows retries — it never silently drops a notification.
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # every 30 minutes (UTC); GitHub cron is best-effort
+  workflow_dispatch:          # manual "Run workflow" button for testing
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger /notify
+        run: |
+          curl -fsS -X POST https://mangotrack.fly.dev/notify \
+            -H "Authorization: Bearer ${{ secrets.CHECK_TOKEN }}"

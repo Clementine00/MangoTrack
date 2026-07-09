@@ -19,6 +19,7 @@ project for learning devops.
 | `GET /track`   | List everything currently tracked. |
 | `DELETE /track/{manga_id}` | Stop tracking a manga and forget its pending notifications. `404` if it wasn't tracked. |
 | `POST /check`  | Sweep every tracked manga for new chapters, queue a notification per new chapter, and deliver pending ones. Secret-gated (`Authorization: Bearer <token>`), fail-closed. See below. |
+| `POST /notify` | Drain the pending-notification queue to ntfy *without* a MangaDex sweep — the delivery/retry backstop, run on a snappier cron than `/check`. Same secret gate. See below. |
 | `GET /metrics` | Prometheus exposition of domain counts (chapters detected, notifications delivered/pending). Scraped by Fly's managed Prometheus. See below. |
 | `GET /docs`    | Auto-generated interactive API docs (Swagger UI). |
 
@@ -33,10 +34,18 @@ chapter, and a tap-through link to MangaDex.
   The workflow has a manual `workflow_dispatch` trigger for on-demand sweeps.
 - **Decoupled detect/deliver.** Detection queues notifications; delivery drains
   the queue and only marks a row delivered on a *successful* push, so a failed
-  send simply retries on the next sweep.
-- **Fail-closed config.** `CHECK_TOKEN` guards `/check`; `NTFY_TOPIC` is the ntfy
-  destination. Both are Fly secrets — unset means the feature does nothing rather
-  than misfiring, so local/test runs never push.
+  send simply retries later.
+- **Separate delivery cron.** Detection (`/check`, gentle 2h) and delivery
+  (`/notify`, `.github/workflows/notify.yml`, snappy ~30min) run on independent
+  cadences. `/check` still delivers at the tail of its sweep — so new chapters go
+  out instantly on the happy path — while `/notify` drains the queue *without* a
+  MangaDex sweep, so a push that failed retries within ~30min instead of waiting
+  up to 2h, and retries cost no wasted upstream calls. Both call the same
+  `deliver_pending()`, so there's one delivery code path, two triggers.
+- **Fail-closed config.** `CHECK_TOKEN` guards both `/check` and `/notify` (one
+  shared secret); `NTFY_TOPIC` is the ntfy destination. Both are Fly secrets —
+  unset means the feature does nothing rather than misfiring, so local/test runs
+  never push.
 
 ## Error tracking
 
